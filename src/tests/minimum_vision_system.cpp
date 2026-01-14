@@ -1,0 +1,155 @@
+#include <chrono>
+#include <opencv2/opencv.hpp>
+#include <thread>
+
+#include "drivers/camera.hpp"
+#include "drivers/dm_imu/dm_imu.hpp"
+#include "core/aimer.hpp"
+#include "core/multithread/mt_detector.hpp"
+#include "core/shooter.hpp"
+#include "core/solver.hpp"
+#include "core/tracker.hpp"
+#include "utils/exiter.hpp"
+#include "utils/img_tools.hpp"
+#include "utils/logger.hpp"
+#include "utils/math_tools.hpp"
+#include "utils/plotter.hpp"
+
+const std::string keys =
+  "{help h usage ? | | 输出命令行参数说明}"
+  "{@config-path   | | yaml配置文件路径 }";
+
+int main(int argc, char * argv[])
+{
+  cv::CommandLineParser cli(argc, argv, keys);
+  if (cli.has("help") || !cli.has("@config-path")) {
+    cli.printMessage();
+    return 0;
+  }
+
+  auto config_path = cli.get<std::string>("@config-path");
+
+  tools::Exiter exiter;
+  tools::Plotter plotter;
+  io::Camera camera(config_path);
+  io::DM_IMU dm_imu;
+
+  auto_aim::multithread::MultiThreadDetector detector(config_path);
+  auto_aim::Solver solver(config_path);
+  auto_aim::Tracker tracker(config_path, solver);
+  auto_aim::Aimer aimer(config_path);
+  auto_aim::Shooter shooter(config_path);
+
+  auto detect_thread = std::thread([&]() {
+    cv::Mat img;
+    std::chrono::steady_clock::time_point t;
+
+    while (!exiter.exit()) {
+      camera.read(img, t);
+      detector.push(img, t);
+    }
+  });
+
+  auto last_t = std::chrono::steady_clock::now();
+  nlohmann::json data;
+
+  while (!exiter.exit()) {
+    auto [img, armors, t] = detector.debug_pop();
+
+    Eigen::Quaterniond q = dm_imu.imu_at(t);
+
+    solver.set_R_gimbal2world(q);
+
+    Eigen::Vector3d gimbal_pos = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
+
+    auto targets = tracker.track(armors, t);
+
+    auto command = aimer.aim(targets, t, 22);
+
+    shooter.shoot(command, aimer, targets, gimbal_pos);
+
+    auto dt = tools::delta_time(t, last_t);
+    last_t = t;
+
+    data["dt"] = dt;
+    data["fps"] = 1 / dt;
+    plotter.plot(data);
+    // 装甲板原始观测数�?
+    data["armor_num"] = armors.size();
+    if (!armors.empty()) {
+      auto min_x = 1e10;
+      auto & armor = armors.front();
+      for (auto & a : armors) {
+        if (a.center.x < min_x) {
+          min_x = a.center.x;
+          armor = a;
+        }
+      }  //always left
+      solver.solve(armor);
+      data["armor_x"] = armor.xyz_in_world[0];
+      data["armor_y"] = armor.xyz_in_world[1];
+      data["armor_yaw"] = armor.ypr_in_world[0] * 57.3;
+      data["armor_yaw_raw"] = armor.yaw_raw * 57.3;
+    }
+
+    if (!targets.empty()) {
+      auto target = targets.front();
+      tools::draw_text(img, fmt::format("[{}]", tracker.state()), {10, 30}, {255, 255, 255});
+
+      // 当前帧target更新�?
+      std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
+      for (const Eigen::Vector4d & xyza : armor_xyza_list) {
+        auto image_points =
+          solver.reproject_armor(xyza.head(3), xyza[3], target.armor_type, target.name);
+        tools::draw_points(img, image_points, {0, 255, 0});
+      }
+
+      // aimer瞄准位置 - 击打点用粗线条和十字准星明确标出
+      auto aim_point = aimer.debug_aim_point;
+      Eigen::Vector4d aim_xyza = aim_point.xyza;
+      auto image_points =
+        solver.reproject_armor(aim_xyza.head(3), aim_xyza[3], target.armor_type, target.name);
+      if (aim_point.valid) {
+        tools::draw_points(img, image_points, {0, 0, 255}, 4);  // red, thick
+        tools::draw_aim_point(img, image_points, {0, 0, 255}, 20, 5);
+      } else {
+        tools::draw_points(img, image_points, {255, 0, 0}, 2);  // blue
+      }
+
+      // 观测器内部数�?
+      Eigen::VectorXd x = target.ekf_x();
+      data["x"] = x[0];
+      data["vx"] = x[1];
+      data["y"] = x[2];
+      data["vy"] = x[3];
+      data["z"] = x[4];
+      data["vz"] = x[5];
+      data["a"] = x[6] * 57.3;
+      data["w"] = x[7];
+      data["r"] = x[8];
+      data["l"] = x[9];
+      data["h"] = x[10];
+      data["last_id"] = target.last_id;
+      data["distance"] = std::sqrt(x[0] * x[0] + x[2] * x[2] + x[4] * x[4]);
+
+      // 卡方检验数�?
+      data["residual_yaw"] = target.ekf().data.at("residual_yaw");
+      data["residual_pitch"] = target.ekf().data.at("residual_pitch");
+      data["residual_distance"] = target.ekf().data.at("residual_distance");
+      data["residual_angle"] = target.ekf().data.at("residual_angle");
+      data["nis"] = target.ekf().data.at("nis");
+      data["nees"] = target.ekf().data.at("nees");
+      data["nis_fail"] = target.ekf().data.at("nis_fail");
+      data["nees_fail"] = target.ekf().data.at("nees_fail");
+      data["recent_nis_failures"] = target.ekf().data.at("recent_nis_failures");
+    }
+    cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺�?
+    cv::imshow("reprojection", img);
+    auto key = cv::waitKey(1);
+    if (key == 'q') break;
+  }
+
+  detect_thread.join();
+
+  return 0;
+}

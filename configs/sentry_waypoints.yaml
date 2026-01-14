@@ -1,0 +1,41 @@
+# ============================================================================
+# RMUL 2026 哨兵导航配置
+# 自动生成，基于场地尺寸
+# ============================================================================
+
+waypoints:
+  # 进攻点 - 向蓝方推进 (确保在空闲区域)
+  attack:
+    - name: "attack"
+      x: 2.0
+      y: 1.5
+      yaw: 0.0
+
+  # 防守点 - 回撤到己方区域
+  defense:
+    - name: "defense"
+      x: -4.0
+      y: -1.5
+      yaw: 3.14
+
+# 触发条件
+triggers:
+  # 血量阈值：高于此值去进攻点，低于此值去防守点
+  health_threshold: 200
+
+# 定位参数
+localization:
+  # 位置变化小于此值(米)认为定位收敛
+  tolerance: 0.1
+  # 连续稳定次数
+  samples: 5
+
+# 所有可用航点参考 (根据需要修改上面的 attack/defense)
+all_waypoints:
+  red_start: {x: -6.0, y: 0.0, yaw: 0.0}
+  blue_start: {x: 6.0, y: 0.0, yaw: 3.14}
+  center: {x: 0.0, y: 0.0, yaw: 0.0}
+  red_attack: {x: 3.0, y: 0.0, yaw: 0.0}
+  red_defense: {x: -5.0, y: 0.0, yaw: 3.14}
+  blue_attack: {x: -3.0, y: 0.0, yaw: 3.14}
+  blue_defense: {x: 5.0, y: 0.0, yaw: 0.0}
